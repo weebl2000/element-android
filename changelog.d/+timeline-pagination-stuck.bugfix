@@ -1,0 +1,1 @@
+Fix loading of older messages which could be stuck until the room was reopened

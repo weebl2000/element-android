@@ -23,6 +23,7 @@ import io.realm.RealmQuery
 import io.realm.RealmResults
 import io.realm.Sort
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import org.matrix.android.sdk.api.extensions.orFalse
 import org.matrix.android.sdk.api.extensions.tryOrNull
 import org.matrix.android.sdk.api.session.crypto.model.MessageVerificationState
@@ -47,6 +48,8 @@ import org.matrix.android.sdk.internal.session.sync.handler.room.ThreadsAwarenes
 import timber.log.Timber
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+
+private const val CHUNK_LINK_TIMEOUT_MILLIS = 10_000L
 
 /**
  * This is a wrapper around a ChunkEntity in the database.
@@ -304,14 +307,15 @@ internal class TimelineChunk(
 
     fun rebuildEvent(eventId: String, builder: (TimelineEvent) -> TimelineEvent?, searchInNext: Boolean, searchInPrev: Boolean): Boolean {
         return tryOrNull {
-            val builtIndex = getBuiltEventIndex(eventId, searchInNext = false, searchInPrev = false)
+            // Do not use getBuiltEventIndex() here, it returns an index in the whole timeline and not in the builtEvents of this chunk.
+            val builtIndex = builtEventsIndexes[eventId]
             if (builtIndex == null) {
                 val foundInPrev = searchInPrev && prevChunk?.rebuildEvent(eventId, builder, searchInNext = false, searchInPrev = true).orFalse()
                 if (foundInPrev) {
                     return true
                 }
                 if (searchInNext) {
-                    return prevChunk?.rebuildEvent(eventId, builder, searchInPrev = false, searchInNext = true).orFalse()
+                    return nextChunk?.rebuildEvent(eventId, builder, searchInPrev = false, searchInNext = true).orFalse()
                 }
                 return false
             }
@@ -483,8 +487,15 @@ internal class TimelineChunk(
             LoadMoreResult.FAILURE
         }
         return if (loadMoreResult != LoadMoreResult.FAILURE) {
-            latch?.await()
-            loadMore(count, direction, fetchOnServerIfNeeded = false)
+            // The latch is completed when the new chunk gets linked to this one. This may never happen, for instance if the received chunk was already
+            // in the database without being linked, so do not wait forever, else it would not be possible to paginate anymore.
+            val isLinked = withTimeoutOrNull(CHUNK_LINK_TIMEOUT_MILLIS) { latch?.await() } != null
+            if (isLinked) {
+                loadMore(count, direction, fetchOnServerIfNeeded = false)
+            } else {
+                Timber.w("The fetched chunk has not been linked to the current one, direction: $direction")
+                LoadMoreResult.FAILURE
+            }
         } else {
             loadMoreResult
         }
