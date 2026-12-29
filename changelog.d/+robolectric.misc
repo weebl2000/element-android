@@ -1,0 +1,1 @@
+Upgrade Robolectric to 4.16.1, to be able to run the unit tests with SDK 36

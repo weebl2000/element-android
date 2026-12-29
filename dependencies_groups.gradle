@@ -105,6 +105,7 @@ ext.groups = [
                         'com.google.j2objc',
                         'com.google.jimfs',
                         'com.google.protobuf',
+                        'com.google.testparameterinjector',
                         'com.google.zxing',
                         'com.googlecode.htmlcompressor',
                         'com.googlecode.json-simple',
