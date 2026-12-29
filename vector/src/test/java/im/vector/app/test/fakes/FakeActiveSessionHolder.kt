@@ -19,6 +19,7 @@ class FakeActiveSessionHolder(
     val instance = mockk<ActiveSessionHolder> {
         every { getActiveSession() } returns fakeSession
         every { getSafeActiveSession() } returns fakeSession
+        every { getSafeActiveSessionAsync(any()) } answers { firstArg<(Session?) -> Unit>().invoke(fakeSession) }
     }
 
     fun expectSetsActiveSession(session: Session) {
@@ -27,5 +28,6 @@ class FakeActiveSessionHolder(
 
     fun givenGetSafeActiveSessionReturns(session: Session?) {
         every { instance.getSafeActiveSession() } returns session
+        every { instance.getSafeActiveSessionAsync(any()) } answers { firstArg<(Session?) -> Unit>().invoke(session) }
     }
 }

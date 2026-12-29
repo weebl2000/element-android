@@ -11,6 +11,7 @@ import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import im.vector.app.core.di.ActiveSessionHolder
 import im.vector.app.core.extensions.startSyncing
+import org.matrix.android.sdk.api.session.Session
 import org.matrix.android.sdk.api.session.sync.SyncState
 import timber.log.Timber
 import javax.inject.Inject
@@ -20,7 +21,17 @@ class EnsureSessionSyncingUseCase @Inject constructor(
         private val activeSessionHolder: ActiveSessionHolder,
 ) {
     fun execute() {
-        val session = activeSessionHolder.getSafeActiveSession() ?: return
+        activeSessionHolder.getSafeActiveSession()?.let(::ensureSyncing)
+    }
+
+    /**
+     * Same as [execute], but does not block the caller if the Session has to be initialized.
+     */
+    fun executeAsync() {
+        activeSessionHolder.getSafeActiveSessionAsync { it?.let(::ensureSyncing) }
+    }
+
+    private fun ensureSyncing(session: Session) {
         if (session.syncService().getSyncState() == SyncState.Idle) {
             Timber.w("EnsureSessionSyncingUseCase: start syncing")
             session.startSyncing(context)
