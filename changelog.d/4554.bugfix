@@ -1,0 +1,1 @@
+Fix messages taking up to one minute to be refreshed when the connection was lost while the application was in background

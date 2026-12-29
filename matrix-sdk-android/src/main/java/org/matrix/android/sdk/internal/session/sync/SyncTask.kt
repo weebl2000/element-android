@@ -17,6 +17,7 @@
 package org.matrix.android.sdk.internal.session.sync
 
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import okhttp3.ResponseBody
 import org.matrix.android.sdk.api.extensions.tryOrNull
 import org.matrix.android.sdk.api.logger.LoggerTag
@@ -57,7 +58,9 @@ internal interface SyncTask : Task<SyncTask.Params, SyncResponse> {
     data class Params(
             val timeout: Long,
             val presence: SyncPresence?,
-            val afterPause: Boolean
+            val afterPause: Boolean,
+            // If set, allows to interrupt the incremental sync request
+            val requestInterrupter: SyncRequestInterrupter? = null,
     )
 }
 
@@ -160,13 +163,18 @@ internal class DefaultSyncTask @Inject constructor(
         } else {
             Timber.tag(loggerTag.value).d("Start incremental sync request with since token $token")
             syncRequestStateTracker.setSyncRequestState(SyncRequestState.IncrementalSyncIdle)
-            val syncResponse = try {
+            val request: suspend () -> SyncResponse = {
                 executeRequest(globalErrorReceiver) {
                     syncAPI.sync(
                             params = requestParams,
                             readTimeOut = readTimeOut
                     )
                 }
+            }
+            val syncResponse = try {
+                params.requestInterrupter?.execute(request) ?: request()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (throwable: Throwable) {
                 Timber.tag(loggerTag.value).e(throwable, "Incremental sync request error")
                 syncRequestStateTracker.setSyncRequestState(SyncRequestState.IncrementalSyncError)

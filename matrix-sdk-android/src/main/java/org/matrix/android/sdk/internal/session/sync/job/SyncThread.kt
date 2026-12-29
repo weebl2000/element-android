@@ -20,6 +20,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.Observer
 import com.squareup.moshi.JsonEncodingException
+import dagger.Lazy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import org.matrix.android.sdk.api.MatrixConfiguration
 import org.matrix.android.sdk.api.extensions.orFalse
 import org.matrix.android.sdk.api.failure.Failure
@@ -38,8 +40,10 @@ import org.matrix.android.sdk.api.logger.LoggerTag
 import org.matrix.android.sdk.api.session.call.MxCall
 import org.matrix.android.sdk.api.session.sync.SyncState
 import org.matrix.android.sdk.api.session.sync.model.SyncResponse
+import org.matrix.android.sdk.internal.di.Authenticated
 import org.matrix.android.sdk.internal.network.NetworkConnectivityChecker
 import org.matrix.android.sdk.internal.session.call.ActiveCallHandler
+import org.matrix.android.sdk.internal.session.sync.SyncRequestInterrupter
 import org.matrix.android.sdk.internal.session.sync.SyncTask
 import org.matrix.android.sdk.internal.settings.DefaultLightweightSettingsStorage
 import org.matrix.android.sdk.internal.util.BackgroundDetectionObserver
@@ -63,6 +67,7 @@ internal class SyncThread @Inject constructor(
         private val activeCallHandler: ActiveCallHandler,
         private val lightweightSettingsStorage: DefaultLightweightSettingsStorage,
         private val matrixConfiguration: MatrixConfiguration,
+        @Authenticated private val okHttpClient: Lazy<OkHttpClient>,
 ) : Thread("Matrix-SyncThread"), NetworkConnectivityChecker.Listener, BackgroundDetectionObserver.Listener {
 
     // The mutable state below must only be written while holding the lock, so that no wake-up can be missed in waitWhile().
@@ -75,8 +80,11 @@ internal class SyncThread @Inject constructor(
     @Volatile private var canReachServer = true
     @Volatile private var isStarted = false
     @Volatile private var isTokenValid = true
+    @Volatile private var isResuming = false
     private var retryNoNetworkTask: TimerTask? = null
     private var previousSyncResponseHasToDevice = false
+
+    private val longPollInterrupter = SyncRequestInterrupter()
 
     private val activeCallListObserver = Observer<MutableList<MxCall>> { activeCalls ->
         if (activeCalls.isEmpty() && backgroundDetectionObserver.isInBackground) {
@@ -102,6 +110,11 @@ internal class SyncThread @Inject constructor(
             // Check again server availability and the token validity
             canReachServer = true
             isTokenValid = true
+            // The connection used by a long poll started before the pause may be dead, do not wait for its timeout.
+            if (longPollInterrupter.interrupt()) {
+                Timber.tag(loggerTag.value).d("Long poll interrupted after a pause")
+                isResuming = true
+            }
             lock.notify()
         }
     }
@@ -137,6 +150,8 @@ internal class SyncThread @Inject constructor(
         retryNoNetworkTask?.cancel()
         synchronized(lock) {
             canReachServer = true
+            // The long poll may be using a connection of the previous network, do not wait for its timeout.
+            longPollInterrupter.interrupt()
             lock.notify()
         }
     }
@@ -176,7 +191,8 @@ internal class SyncThread @Inject constructor(
                 waitWhile { !isTokenValid }
                 Timber.tag(loggerTag.value).d("...unlocked")
             } else {
-                if (state !is SyncState.Running) {
+                if (state !is SyncState.Running || isResuming) {
+                    synchronized(lock) { isResuming = false }
                     updateStateTo(SyncState.Running(afterPause = true))
                 }
                 val afterPause = state.let { it is SyncState.Running && it.afterPause }
@@ -187,7 +203,13 @@ internal class SyncThread @Inject constructor(
                 }
                 Timber.tag(loggerTag.value).d("Execute sync request with timeout $timeout")
                 val presence = lightweightSettingsStorage.getSyncPresenceStatus()
-                val params = SyncTask.Params(timeout, presence, afterPause = afterPause)
+                val params = SyncTask.Params(
+                        timeout = timeout,
+                        presence = presence,
+                        afterPause = afterPause,
+                        // Interrupt only long polls. Other requests can take time to be computed by the server, and would be restarted from the beginning.
+                        requestInterrupter = longPollInterrupter.takeIf { timeout > 0 },
+                )
                 val sync = syncScope.launch {
                     previousSyncResponseHasToDevice = doSync(params)
                 }
@@ -231,6 +253,9 @@ internal class SyncThread @Inject constructor(
      */
     private suspend fun doSync(params: SyncTask.Params): Boolean {
         return try {
+            if (params.afterPause) {
+                evictIdleConnections()
+            }
             val syncResponse = syncTask.execute(params)
             _syncFlow.emit(syncResponse)
             syncResponse.toDevice?.events?.isNotEmpty().orFalse()
@@ -243,6 +268,7 @@ internal class SyncThread @Inject constructor(
                 Timber.tag(loggerTag.value).d("Timeout")
             } else if (failure is CancellationException) {
                 Timber.tag(loggerTag.value).d("Cancelled")
+                evictIdleConnections()
             } else if (failure.isTokenError()) {
                 // No token or invalid token, stop the thread
                 Timber.tag(loggerTag.value).w(failure, "Token error")
@@ -266,6 +292,13 @@ internal class SyncThread @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Idle connections may be dead after a pause or a change of network. OkHttp does not detect it before reusing them for a GET request.
+     */
+    private fun evictIdleConnections() {
+        okHttpClient.get().connectionPool.evictAll()
     }
 
     private fun updateStateTo(newState: SyncState): Unit = synchronized(lock) {
