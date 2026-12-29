@@ -65,15 +65,16 @@ internal class SyncThread @Inject constructor(
         private val matrixConfiguration: MatrixConfiguration,
 ) : Thread("Matrix-SyncThread"), NetworkConnectivityChecker.Listener, BackgroundDetectionObserver.Listener {
 
-    private var state: SyncState = SyncState.Idle
-    private var liveState = MutableLiveData(state)
+    // The mutable state below must only be written while holding the lock, so that no wake-up can be missed in waitWhile().
     private val lock = Object()
+    @Volatile private var state: SyncState = SyncState.Idle
+    private var liveState = MutableLiveData(state)
     private val syncScope = CoroutineScope(SupervisorJob())
     private val debouncer = Debouncer(createUIHandler())
 
-    private var canReachServer = true
-    private var isStarted = false
-    private var isTokenValid = true
+    @Volatile private var canReachServer = true
+    @Volatile private var isStarted = false
+    @Volatile private var isTokenValid = true
     private var retryNoNetworkTask: TimerTask? = null
     private var previousSyncResponseHasToDevice = false
 
@@ -143,7 +144,7 @@ internal class SyncThread @Inject constructor(
     override fun run() {
         Timber.tag(loggerTag.value).d("Start syncing...")
 
-        isStarted = true
+        synchronized(lock) { isStarted = true }
         networkConnectivityChecker.register(this)
         backgroundDetectionObserver.register(this)
         registerActiveCallsObserver()
@@ -152,7 +153,7 @@ internal class SyncThread @Inject constructor(
             if (!isStarted) {
                 Timber.tag(loggerTag.value).d("Sync is Paused. Waiting...")
                 updateStateTo(SyncState.Paused)
-                synchronized(lock) { lock.wait() }
+                waitWhile { !isStarted }
                 Timber.tag(loggerTag.value).d("...unlocked")
             } else if (!canReachServer) {
                 Timber.tag(loggerTag.value).d("No network. Waiting...")
@@ -164,7 +165,7 @@ internal class SyncThread @Inject constructor(
                         lock.notify()
                     }
                 }
-                synchronized(lock) { lock.wait() }
+                waitWhile { !canReachServer }
                 Timber.tag(loggerTag.value).d("...retry")
             } else if (!isTokenValid) {
                 if (state == SyncState.Killing) {
@@ -172,7 +173,7 @@ internal class SyncThread @Inject constructor(
                 }
                 Timber.tag(loggerTag.value).d("Token is invalid. Waiting...")
                 updateStateTo(SyncState.InvalidToken)
-                synchronized(lock) { lock.wait() }
+                waitWhile { !isTokenValid }
                 Timber.tag(loggerTag.value).d("...unlocked")
             } else {
                 if (state !is SyncState.Running) {
@@ -203,6 +204,16 @@ internal class SyncThread @Inject constructor(
         unregisterActiveCallsObserver()
     }
 
+    /**
+     * Block the thread while the condition is true, or until the thread is killed.
+     * The condition is checked while holding the lock, so a change which occurs just before waiting is not missed.
+     */
+    private fun waitWhile(condition: () -> Boolean) = synchronized(lock) {
+        while (condition() && state != SyncState.Killing) {
+            lock.wait()
+        }
+    }
+
     private fun registerActiveCallsObserver() {
         syncScope.launch(Dispatchers.Main) {
             activeCallHandler.getActiveCallsLiveData().observeForever(activeCallListObserver)
@@ -225,7 +236,7 @@ internal class SyncThread @Inject constructor(
             syncResponse.toDevice?.events?.isNotEmpty().orFalse()
         } catch (failure: Throwable) {
             if (failure is Failure.NetworkConnection) {
-                canReachServer = false
+                synchronized(lock) { canReachServer = false }
             }
             if (failure is Failure.NetworkConnection && failure.cause is SocketTimeoutException) {
                 // Timeout are not critical
@@ -235,8 +246,10 @@ internal class SyncThread @Inject constructor(
             } else if (failure.isTokenError()) {
                 // No token or invalid token, stop the thread
                 Timber.tag(loggerTag.value).w(failure, "Token error")
-                isStarted = false
-                isTokenValid = false
+                synchronized(lock) {
+                    isStarted = false
+                    isTokenValid = false
+                }
             } else {
                 Timber.tag(loggerTag.value).e(failure)
                 if (failure !is Failure.NetworkConnection || failure.cause is JsonEncodingException) {
@@ -255,9 +268,13 @@ internal class SyncThread @Inject constructor(
         }
     }
 
-    private fun updateStateTo(newState: SyncState) {
+    private fun updateStateTo(newState: SyncState): Unit = synchronized(lock) {
         Timber.tag(loggerTag.value).d("Update state from $state to $newState")
         if (newState == state) {
+            return
+        }
+        if (state == SyncState.Killing && newState != SyncState.Killed) {
+            // Do not lose the kill request, else the thread will never end
             return
         }
         state = newState

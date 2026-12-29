@@ -90,9 +90,12 @@ class ActiveSessionHolder @Inject constructor(
         return runBlocking { getOrInitializeSession() }
     }
 
+    /**
+     * Unlike [getSafeActiveSession], if the Session is being initialized by another thread, this waits for the Session to be opened.
+     */
     fun getSafeActiveSessionAsync(withSession: ((Session?) -> Unit)) {
         applicationCoroutineScope.launch(coroutineDispatchers.io) {
-            val session = getOrInitializeSession()
+            val session = initializeSessionIfNeeded()
             withSession(session)
         }
     }
@@ -103,11 +106,14 @@ class ActiveSessionHolder @Inject constructor(
     }
 
     suspend fun getOrInitializeSession(): Session? {
-        return activeSessionReference.get()
-                ?: sessionInitializer.tryInitialize(readCurrentSession = { activeSessionReference.get() }) { session ->
-                    setActiveSession(session)
-                    configureAndStartSessionUseCase.execute(session, startSyncing = false)
-                }
+        return activeSessionReference.get() ?: initializeSessionIfNeeded()
+    }
+
+    private suspend fun initializeSessionIfNeeded(): Session? {
+        return sessionInitializer.tryInitialize(readCurrentSession = { activeSessionReference.get() }) { session ->
+            setActiveSession(session)
+            configureAndStartSessionUseCase.execute(session, startSyncing = false)
+        }
     }
 
     fun isWaitingForSessionInitialization() = activeSessionReference.get() == null && authenticationService.hasAuthenticatedSessions()

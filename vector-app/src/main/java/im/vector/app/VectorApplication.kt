@@ -41,6 +41,7 @@ import im.vector.app.core.debug.LeakDetector
 import im.vector.app.core.di.ActiveSessionHolder
 import im.vector.app.core.pushers.FcmHelper
 import im.vector.app.core.resources.BuildMeta
+import im.vector.app.core.session.EnsureSessionSyncingUseCase
 import im.vector.app.features.analytics.DecryptionFailureTracker
 import im.vector.app.features.analytics.VectorAnalytics
 import im.vector.app.features.analytics.plan.SuperProperties
@@ -102,6 +103,7 @@ class VectorApplication :
     @Inject lateinit var leakDetector: LeakDetector
     @Inject lateinit var vectorLocale: VectorLocale
     @Inject lateinit var webRtcCallManager: WebRtcCallManager
+    @Inject lateinit var ensureSessionSyncingUseCase: EnsureSessionSyncingUseCase
 
     // font thread handler
     private var fontThreadHandler: Handler? = null
@@ -174,6 +176,8 @@ class VectorApplication :
             override fun onResume(owner: LifecycleOwner) {
                 Timber.i("App entered foreground")
                 fcmHelper.onEnterForeground(activeSessionHolder)
+                // If the system has killed the process, any Activity can be restored first, without going through MainActivity or HomeActivity
+                ensureSessionSyncingUseCase.executeAsync()
                 if (webRtcCallManager.currentCall.get() == null) {
                     Timber.i("App entered foreground and no active call: stop any background sync")
                     activeSessionHolder.getSafeActiveSessionAsync {

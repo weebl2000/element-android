@@ -1,0 +1,1 @@
+Fix messages not refreshing when the application is restored after being killed in background by the system

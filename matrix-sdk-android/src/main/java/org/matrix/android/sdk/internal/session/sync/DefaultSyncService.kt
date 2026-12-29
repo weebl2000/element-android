@@ -60,12 +60,13 @@ internal class DefaultSyncService @Inject constructor(
         SyncWorker.stopAnyBackgroundSync(workManagerProvider)
     }
 
+    @Synchronized
     override fun startSync(fromForeground: Boolean) {
         Timber.i("Starting sync thread")
         assert(sessionState.isOpen)
         val localSyncThread = getSyncThread()
-        localSyncThread.setInitialForeground(fromForeground)
         if (!localSyncThread.isAlive) {
+            localSyncThread.setInitialForeground(fromForeground)
             localSyncThread.start()
         } else {
             localSyncThread.restart()
@@ -73,6 +74,7 @@ internal class DefaultSyncService @Inject constructor(
         }
     }
 
+    @Synchronized
     override fun stopSync() {
         assert(sessionState.isOpen)
         syncThread?.kill()
@@ -93,6 +95,7 @@ internal class DefaultSyncService @Inject constructor(
         return syncTokenStore.getLastToken() != null
     }
 
+    @Synchronized
     private fun getSyncThread(): SyncThread {
         return syncThread ?: syncThreadProvider.get().also {
             syncThread = it
