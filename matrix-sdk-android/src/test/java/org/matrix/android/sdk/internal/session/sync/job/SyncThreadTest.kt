@@ -22,25 +22,30 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import okhttp3.OkHttpClient
 import org.amshove.kluent.shouldBeEqualTo
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.matrix.android.sdk.api.MatrixConfiguration
+import org.matrix.android.sdk.api.SyncConfig
 import org.matrix.android.sdk.api.session.sync.SyncState
 import org.matrix.android.sdk.api.session.sync.model.SyncResponse
 import org.matrix.android.sdk.internal.session.sync.SyncTask
 import org.matrix.android.sdk.internal.util.createUIHandler
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TIMEOUT_MS = 5_000L
+private const val LONG_POLL_TIMEOUT_MS = 30_000L
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SyncThreadTest {
@@ -50,6 +55,8 @@ class SyncThreadTest {
     private val firstSyncStarted = CountDownLatch(1)
     private val finishFirstSync = CountDownLatch(1)
     private val secondSyncStarted = CountDownLatch(1)
+    private val receivedParams = LinkedBlockingQueue<SyncTask.Params>()
+    private val fakeOkHttpClient = mockk<OkHttpClient>(relaxed = true)
 
     private lateinit var syncThread: SyncThread
 
@@ -75,7 +82,10 @@ class SyncThreadTest {
                 backgroundDetectionObserver = mockk(relaxed = true),
                 activeCallHandler = mockk(relaxed = true),
                 lightweightSettingsStorage = mockk(relaxed = true),
-                matrixConfiguration = mockk<MatrixConfiguration>(relaxed = true),
+                matrixConfiguration = mockk<MatrixConfiguration>(relaxed = true) {
+                    every { syncConfig } returns SyncConfig(longPollTimeout = LONG_POLL_TIMEOUT_MS)
+                },
+                okHttpClient = { fakeOkHttpClient },
         ).apply { isDaemon = true }
     }
 
@@ -107,6 +117,64 @@ class SyncThreadTest {
         syncThread.isAlive shouldBeEqualTo false
         syncThread.currentState() shouldBeEqualTo SyncState.Killed
     }
+
+    @Test
+    fun `given a pending long poll, when restarting after a pause, then a new request is sent without waiting for the server`() {
+        givenLongPollsNeverEnd()
+        startAndAwaitLongPoll()
+
+        syncThread.pause()
+        syncThread.restart()
+
+        val params = nextParams()
+        params?.timeout shouldBeEqualTo 0L
+        params?.afterPause shouldBeEqualTo true
+        verify(atLeast = 2) { fakeOkHttpClient.connectionPool.evictAll() }
+    }
+
+    @Test
+    fun `given a pending long poll, when connectivity changes, then a new long poll is sent`() {
+        givenLongPollsNeverEnd()
+        startAndAwaitLongPoll()
+
+        syncThread.onConnectivityChanged()
+
+        nextParams()?.timeout shouldBeEqualTo LONG_POLL_TIMEOUT_MS
+        verify(atLeast = 2) { fakeOkHttpClient.connectionPool.evictAll() }
+    }
+
+    @Test
+    fun `given a pending request which is not a long poll, when restarting after a pause, then it is not interrupted`() {
+        syncThread.start()
+        firstSyncStarted.await(TIMEOUT_MS, TimeUnit.MILLISECONDS) shouldBeEqualTo true
+
+        syncThread.pause()
+        syncThread.restart()
+        syncThread.onConnectivityChanged()
+
+        secondSyncStarted.await(500, TimeUnit.MILLISECONDS) shouldBeEqualTo false
+        finishFirstSync.countDown()
+        secondSyncStarted.await(TIMEOUT_MS, TimeUnit.MILLISECONDS) shouldBeEqualTo true
+    }
+
+    private fun givenLongPollsNeverEnd() {
+        coEvery { fakeSyncTask.execute(any()) } coAnswers {
+            val params = firstArg<SyncTask.Params>()
+            receivedParams.add(params)
+            params.requestInterrupter?.execute { awaitCancellation() }
+            SyncResponse()
+        }
+    }
+
+    private fun startAndAwaitLongPoll() {
+        syncThread.start()
+        nextParams()?.timeout shouldBeEqualTo 0L
+        nextParams()?.timeout shouldBeEqualTo LONG_POLL_TIMEOUT_MS
+        // Let the long poll be registered
+        Thread.sleep(200)
+    }
+
+    private fun nextParams(): SyncTask.Params? = receivedParams.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS)
 
     /**
      * The state is posted to the handler after the thread has decided to wait, and before it actually waits.
